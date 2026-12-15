@@ -1,0 +1,7 @@
+/dist/
+/567release
+*.test
+*.key
+*.pem
+*.seed
+.env*
