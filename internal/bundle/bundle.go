@@ -1,7 +1,7 @@
 //go:build linux
 
-// Package bundle seals and transfers Linux development builds. It never
-// runs candidates, installs services or reads platform configuration.
+// Package bundle seals, transfers and verifies Linux development builds.
+// Launch requires an explicitly selected revision and a separate manifest pin.
 package bundle
 
 import (
@@ -66,7 +66,11 @@ func (m manifest) encode() []byte {
 
 // Keep the directory open for every lookup and never follow a member link.
 func openDir(path string) (*os.File, error) {
-	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
+	return openDirAt(unix.AT_FDCWD, path)
+}
+
+func openDirAt(parent int, path string) (*os.File, error) {
+	fd, err := unix.Openat2(parent, path, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_NO_SYMLINKS,
 	})
@@ -120,22 +124,17 @@ func decode(raw, sig []byte, pub ed25519.PublicKey, version, arch string) (manif
 }
 
 // Check the signed digest before inspecting metadata on a received file.
-func inspect(dir *os.File, name, arch string, want *artifact) (artifact, string, error) {
-	f, size, err := member(dir, name, maxBinary, 0755)
-	if err != nil {
-		return artifact{}, "", err
-	}
-	defer f.Close()
+func inspect(f *os.File, size int64, arch string, want *artifact) (artifact, string, error) {
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(f, maxBinary+1))
-	a := artifact{name, size, hex.EncodeToString(hash.Sum(nil))}
+	a := artifact{f.Name(), size, hex.EncodeToString(hash.Sum(nil))}
 	if err != nil || n != size || want != nil && a != *want {
 		return artifact{}, "", errInvalid
 	}
 	if _, err = f.Seek(0, io.SeekStart); err != nil {
 		return artifact{}, "", errInvalid
 	}
-	toolchain, err := inspectBinary(f, name, arch)
+	toolchain, err := inspectBinary(f, f.Name(), arch)
 	if err != nil || toolchain == "" {
 		return artifact{}, "", errInvalid
 	}
@@ -145,46 +144,77 @@ func inspect(dir *os.File, name, arch string, want *artifact) (artifact, string,
 // Verify requires an out-of-band key and the exact requested build, including
 // on rollback. The bundle is never used as a source of trust.
 func Verify(path, version, arch string, pub ed25519.PublicKey) error {
-	return verify(path, version, arch, pub, nil)
-}
-
-func verify(path, version, arch string, pub ed25519.PublicKey, digest *string) error {
 	dir, err := openDir(path)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return verifyDir(dir, version, arch, pub, digest)
+	return verifyDir(dir, version, arch, pub, nil)
 }
 
 func verifyDir(dir *os.File, version, arch string, pub ed25519.PublicKey, digest *string) error {
+	_, sum, err := verifyBuild(dir, version, arch, pub, "")
+	if err == nil && digest != nil {
+		*digest = sum
+	}
+	return err
+}
+
+// The launch path keeps the exact descriptor read by inspect. It must never
+// reopen a program by name between checking its digest and executing it.
+func verifyBuild(dir *os.File, version, arch string, pub ed25519.PublicKey, keep string) (*os.File, string, error) {
 	entries, err := dir.Readdirnames(len(binaryNames) + 3)
 	if err != nil || len(entries) != len(binaryNames)+2 {
-		return errInvalid
+		return nil, "", errInvalid
 	}
 	raw, err := readControl(dir, "manifest.json", maxManifest)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	sig, err := readControl(dir, "manifest.sig", ed25519.SignatureSize)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	m, err := decode(raw, sig, pub, version, arch)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	for _, a := range m.Files {
-		_, toolchain, err := inspect(dir, a.Name, arch, &a)
-		if err != nil || toolchain != m.Toolchain {
-			return errInvalid
+	// Verify the program being started last so nothing else needs to be
+	// opened after it, even if checking a sibling fails.
+	var selected *artifact
+	for i := range m.Files {
+		a := &m.Files[i]
+		if a.Name == keep {
+			selected = a
+			continue
 		}
+		f, err := verifiedMember(dir, m, a)
+		if err != nil {
+			return nil, "", err
+		}
+		f.Close()
 	}
-	if digest != nil {
-		sum := sha256.Sum256(raw)
-		*digest = hex.EncodeToString(sum[:])
+	if keep == "" {
+		return nil, checksum(raw), nil
 	}
-	return nil
+	if selected == nil {
+		return nil, "", errInvalid
+	}
+	f, err := verifiedMember(dir, m, selected)
+	return f, checksum(raw), err
+}
+
+func verifiedMember(dir *os.File, m manifest, a *artifact) (*os.File, error) {
+	f, size, err := member(dir, a.Name, maxBinary, 0755)
+	if err != nil {
+		return nil, err
+	}
+	_, toolchain, err := inspect(f, size, m.Arch, a)
+	if err != nil || toolchain != m.Toolchain {
+		f.Close()
+		return nil, errInvalid
+	}
+	return f, nil
 }
 
 func writeFile(dir *os.File, name string, mode os.FileMode, src io.Reader, size int64) error {
@@ -213,7 +243,12 @@ func stageBinary(src, dst *os.File, name, arch string) (artifact, string, error)
 	if err = writeFile(dst, name, 0755, f, size); err != nil {
 		return artifact{}, "", err
 	}
-	return inspect(dst, name, arch, nil)
+	copied, n, err := member(dst, name, maxBinary, 0755)
+	if err != nil {
+		return artifact{}, "", err
+	}
+	defer copied.Close()
+	return inspect(copied, n, arch, nil)
 }
 
 // Pack uses a new private directory on the destination filesystem. Interrupted

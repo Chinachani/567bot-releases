@@ -5,10 +5,10 @@ package bundle
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -63,6 +63,12 @@ func readSelection(root *os.File, arch, key string) (selection, error) {
 // Current validates the exact manifest selected by the local operator. The
 // caller must independently pin the expected build, key and architecture.
 func Current(store, expected, arch string, pub ed25519.PublicKey) error {
+	return withSelected(store, expected, arch, pub, "", "", nil)
+}
+
+// Keep the same store locked through verification and process replacement.
+// All descriptors have O_CLOEXEC, so a running service never blocks upgrades.
+func withSelected(store, expected, arch string, pub ed25519.PublicKey, pin, program string, launch func(*os.File) error) error {
 	if !target(expected, arch) || len(pub) != ed25519.PublicKeySize {
 		return errSelection
 	}
@@ -75,21 +81,43 @@ func Current(store, expected, arch string, pub ed25519.PublicKey) error {
 		return errSelection
 	}
 	s, err := readSelection(root, arch, fingerprint(pub))
-	if err != nil || s.Current.Version != expected {
+	if err != nil || s.Current.Version != expected || launch != nil && s.Current.Manifest != pin {
 		return errSelection
 	}
-	return verifyRevision(store, s.Current, arch, pub)
-}
-
-func verifyRevision(store string, rev revision, arch string, pub ed25519.PublicKey) error {
-	var digest string
-	if err := verify(filepath.Join(store, rev.Version), rev.Version, arch, pub, &digest); err != nil {
+	dir, err := openDirAt(int(root.Fd()), expected)
+	if err != nil {
+		return errSelection
+	}
+	defer dir.Close()
+	if launch != nil && !privateDir(dir) {
+		return errSelection
+	}
+	f, sum, err := verifyBuild(dir, expected, arch, pub, program)
+	if err != nil {
 		return err
 	}
-	if digest != rev.Manifest {
+	if f != nil {
+		defer f.Close()
+	}
+	if sum != s.Current.Manifest {
 		return errSelection
 	}
+	if launch != nil {
+		if f == nil {
+			return errInvalid
+		}
+		return launch(f)
+	}
 	return nil
+}
+
+func verifyRevision(root *os.File, rev *revision, arch string, pub ed25519.PublicKey) error {
+	dir, err := openDirAt(int(root.Fd()), rev.Version)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return verifyDir(dir, rev.Version, arch, pub, &rev.Manifest)
 }
 
 // Select serializes cooperating writers and compares the expected old version.
@@ -114,7 +142,7 @@ func Select(store, expected, next, arch string, pub ed25519.PublicKey, rollback 
 		if rollback {
 			return errSelection
 		}
-		if _, err := os.Lstat(filepath.Join(store, stateName)); !os.IsNotExist(err) {
+		if !absent(root, stateName) {
 			return errSelection
 		}
 	} else {
@@ -131,7 +159,7 @@ func Select(store, expected, next, arch string, pub ed25519.PublicKey, rollback 
 	} else if number(next) <= s.Highest {
 		return errSelection
 	}
-	if err := verify(filepath.Join(store, next), next, arch, pub, &candidate.Manifest); err != nil {
+	if err := verifyRevision(root, &candidate, arch, pub); err != nil {
 		return err
 	}
 	if rollback {
@@ -142,7 +170,7 @@ func Select(store, expected, next, arch string, pub ed25519.PublicKey, rollback 
 	} else {
 		if expected != "none" {
 			prev := s.Current
-			if err := verifyRevision(store, prev, arch, pub); err != nil {
+			if err := verifyRevision(root, &prev, arch, pub); err != nil || prev != s.Current {
 				return errSelection
 			}
 			s.Previous = &prev
@@ -151,10 +179,12 @@ func Select(store, expected, next, arch string, pub ed25519.PublicKey, rollback 
 	}
 	s.Current = candidate
 	raw, _ := json.Marshal(s)
-	f, err := os.CreateTemp(store, ".567bot-select-")
+	stage := ".567bot-select-" + rand.Text()
+	temp, err := unix.Openat(fd, stage, unix.O_WRONLY|unix.O_CLOEXEC|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return errOutput
 	}
+	f := os.NewFile(uintptr(temp), stage)
 	if _, err = f.Write(raw); err != nil || f.Chmod(0644) != nil || f.Sync() != nil {
 		f.Close()
 		return errOutput
@@ -166,7 +196,7 @@ func Select(store, expected, next, arch string, pub ed25519.PublicKey, rollback 
 	if expected == "none" {
 		flags = unix.RENAME_NOREPLACE
 	}
-	if unix.Renameat2(fd, filepath.Base(f.Name()), fd, stateName, flags) != nil || root.Sync() != nil {
+	if unix.Renameat2(fd, stage, fd, stateName, flags) != nil || root.Sync() != nil {
 		return errOutput
 	}
 	return nil

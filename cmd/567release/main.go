@@ -23,7 +23,8 @@ var usage = errors.New(`567release pack 构建目录 新包目录 0.1.0-dev.序�
 567release verify 包目录 预期版本 架构 可信公钥
 567release current 私有目录 预期版本 架构 可信公钥
 567release select|rollback 私有目录 原版本 目标版本 架构 可信公钥
-公钥和归档 SHA256 请独立核对。仅 fetch 联网，按 BOT567_PROXY 路由。导入后仍需明确选择版本。`)
+567release run 私有目录 预期版本 架构 可信公钥 清单SHA256 567bot|567bot-launcher|onebot11 [程序参数...]
+请独立核对公钥、归档和清单 SHA256。fetch 按 BOT567_PROXY 下载，导入后仍需明确选择版本。run 启动的程序可按其配置联网。`)
 
 func transfer(args []string, out io.Writer) error {
 	if len(args) == 0 || (args[0] == "export" && len(args) != 6) || (args[0] != "export" && len(args) != 7) {
@@ -108,6 +109,10 @@ func main() {
 	if len(args) == 1 && (args[0] == "help" || args[0] == "--help") {
 		fmt.Println(usage)
 		return
+	}
+	if len(args) > 0 && args[0] == "run" {
+		fmt.Fprintln(os.Stderr, launch(args[1:]))
+		os.Exit(1)
 	}
 	if len(args) > 0 && (args[0] == "export" || args[0] == "import" || args[0] == "fetch") {
 		if err := transfer(args, os.Stdout); err != nil {
