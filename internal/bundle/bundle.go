@@ -1,7 +1,7 @@
 //go:build linux
 
-// Package bundle seals a Linux development build. It does not run candidates,
-// install binaries, read platform configuration, or contact a remote registry.
+// Package bundle seals and transfers Linux development builds. It never
+// runs candidates, installs services or reads platform configuration.
 package bundle
 
 import (
@@ -66,11 +66,14 @@ func (m manifest) encode() []byte {
 
 // Keep the directory open for every lookup and never follow a member link.
 func openDir(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
 	if err != nil {
 		return nil, errInvalid
 	}
-	return f, nil
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func member(dir *os.File, name string, limit int64, mode os.FileMode) (*os.File, int64, error) {
@@ -109,7 +112,7 @@ func decode(raw, sig []byte, pub ed25519.PublicKey, version, arch string) (manif
 		return manifest{}, errInvalid
 	}
 	for i, a := range m.Files {
-		if a.Name != binaryNames[i] || a.Bytes < 1 || a.Bytes > maxBinary || len(a.SHA256) != 64 {
+		if a.Name != binaryNames[i] || a.Bytes < 1 || a.Bytes > maxBinary || !validDigest(a.SHA256) {
 			return manifest{}, errInvalid
 		}
 	}
@@ -151,6 +154,10 @@ func verify(path, version, arch string, pub ed25519.PublicKey, digest *string) e
 		return err
 	}
 	defer dir.Close()
+	return verifyDir(dir, version, arch, pub, digest)
+}
+
+func verifyDir(dir *os.File, version, arch string, pub ed25519.PublicKey, digest *string) error {
 	entries, err := dir.Readdirnames(len(binaryNames) + 3)
 	if err != nil || len(entries) != len(binaryNames)+2 {
 		return errInvalid
@@ -228,7 +235,10 @@ func Pack(srcPath, out, version, arch string, seed []byte) error {
 	if err != nil || !slices.Equal(names, binaryNames[:]) {
 		return errInvalid
 	}
-	root := filepath.Dir(out)
+	root, name := filepath.Split(out)
+	if root == "" {
+		root = "."
+	}
 	parent, err := openDir(root)
 	if err != nil {
 		return errOutput
@@ -237,14 +247,10 @@ func Pack(srcPath, out, version, arch string, seed []byte) error {
 	if !privateDir(parent) {
 		return errOutput
 	}
-	if _, err = os.Lstat(out); !os.IsNotExist(err) {
+	if name == "" || !absent(parent, name) {
 		return errOutput
 	}
-	path, err := os.MkdirTemp(root, ".567bot-stage-")
-	if err != nil {
-		return errOutput
-	}
-	dst, err := openDir(path)
+	dst, stage, err := newStage(parent)
 	if err != nil {
 		return errOutput
 	}
@@ -266,12 +272,8 @@ func Pack(srcPath, out, version, arch string, seed []byte) error {
 	if writeFile(dst, "manifest.json", 0644, bytes.NewReader(raw), int64(len(raw))) != nil || writeFile(dst, "manifest.sig", 0644, bytes.NewReader(sig), int64(len(sig))) != nil || dst.Sync() != nil {
 		return errOutput
 	}
-	if err = Verify(path, version, arch, pub); err != nil {
+	if err = verifyDir(dst, version, arch, pub, nil); err != nil {
 		return err
 	}
-	fd := int(parent.Fd())
-	if unix.Renameat2(fd, filepath.Base(path), fd, filepath.Base(out), unix.RENAME_NOREPLACE) != nil || parent.Sync() != nil {
-		return errOutput
-	}
-	return nil
+	return publish(parent, stage, name)
 }

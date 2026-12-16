@@ -3,9 +3,25 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"strings"
 	"testing"
 )
+
+func TestTransferUsage(t *testing.T) {
+	for _, args := range [][]string{
+		nil, {"export"}, {"import"}, {"fetch", "https://internal"},
+		{"export", "src", "file.tar.gz", "0.1.0-dev.1", "amd64", "bad-key"},
+		{"import", "src", "store", "0.1.0-dev.1", "amd64", strings.Repeat("1", 64)},
+		{"fetch", "src", "store", "0.1.0-dev.1", "amd64", "bad-key", strings.Repeat("1", 64)},
+	} {
+		var out bytes.Buffer
+		if err := transfer(args, &out); err != usage || out.Len() != 0 {
+			t.Fatal("invalid command returned a receipt")
+		}
+	}
+}
 
 func TestSeedHandling(t *testing.T) {
 	args := []string{"pack", "absent", "unused", "0.1.0-dev.1", "amd64"}

@@ -58,7 +58,12 @@ func TestInspectBinaryExisting(t *testing.T) {
 }
 
 func TestInspectBinaryInvalidFile(t *testing.T) {
-	file, err := os.Open("binary_test.go")
+	// Keep the compiled suite runnable on an isolated host without sources.
+	path := filepath.Join(t.TempDir(), "invalid")
+	if err := os.WriteFile(path, []byte("not an executable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}

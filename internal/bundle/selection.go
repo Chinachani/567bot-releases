@@ -51,10 +51,10 @@ func readSelection(root *os.File, arch, key string) (selection, error) {
 		return selection{}, errSelection
 	}
 	canonical, _ := json.Marshal(s)
-	if !bytes.Equal(raw, canonical) || s.Arch != arch || s.KeyID != key || !target(s.Current.Version, arch) || len(s.Current.Manifest) != 64 || s.Highest < number(s.Current.Version) || s.Highest > 999999999 {
+	if !bytes.Equal(raw, canonical) || s.Arch != arch || s.KeyID != key || !target(s.Current.Version, arch) || !validDigest(s.Current.Manifest) || s.Highest < number(s.Current.Version) || s.Highest > 999999999 {
 		return selection{}, errSelection
 	}
-	if p := s.Previous; p != nil && (!target(p.Version, arch) || number(p.Version) >= number(s.Current.Version) || len(p.Manifest) != 64) {
+	if p := s.Previous; p != nil && (!target(p.Version, arch) || number(p.Version) >= number(s.Current.Version) || !validDigest(p.Manifest)) {
 		return selection{}, errSelection
 	}
 	return s, nil
